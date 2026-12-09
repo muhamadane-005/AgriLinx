@@ -1,0 +1,102 @@
+rules_version = '2';
+// AgriLYNX — isolation multi-clients. Rôle et clientId viennent des custom claims posés côté serveur.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function role() { return request.auth.token.role; }
+    function isSuper() { return signedIn() && role() == 'super_admin'; }
+    function isAdmin() { return signedIn() && (role() == 'admin' || role() == 'super_admin'); }
+    function isTech() { return signedIn() && role() == 'technician'; }
+    function isStaff() { return isAdmin() || isTech(); }
+    function isClientUser() {
+      return signedIn() && (role() == 'farmer' || role() == 'advisor') && request.auth.token.clientId is string;
+    }
+    function ownsClient(clientId) { return isClientUser() && request.auth.token.clientId == clientId; }
+    function untouched(fields) { return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields); }
+
+    // Profils : lecture de son propre profil ; le rôle et le clientId ne sont jamais modifiables côté client.
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isStaff());
+      allow update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['locale', 'voice', 'updatedAt'])
+        && request.resource.data.locale in ['fr', 'en', 'wo', 'ser', 'ff']
+        && request.resource.data.voice in ['recorded_audio', 'synthesis', 'off'];
+      // Création / désactivation : Cloud Functions uniquement (claims + audit).
+      allow create, delete: if false;
+    }
+
+    match /clients/{clientId} {
+      allow read: if isStaff() || ownsClient(clientId);
+      allow create, update: if isStaff();
+      allow delete: if isSuper();
+    }
+
+    // Inventaire des drones : toute écriture passe par les Cloud Functions (secret d'activation, un seul
+    // propriétaire, historique et audit). L'agriculteur voit seulement le drone qui lui est associé.
+    match /drones/{droneId} {
+      allow read: if isStaff() || (isClientUser() && resource.data.clientId == request.auth.token.clientId);
+      allow write: if false;
+      match /history/{hId} {
+        allow read: if isStaff();
+        allow write: if false;
+      }
+    }
+
+    match /farms/{farmId} {
+      allow read: if isStaff() || (isClientUser() && resource.data.clientId == request.auth.token.clientId);
+      allow create, update: if isStaff();
+      allow delete: if isAdmin();
+    }
+
+    // Parcelles : écriture par Cloud Functions uniquement (validation de la géométrie, superficie recalculée
+    // par le serveur, audit). Un agriculteur ne peut jamais modifier des limites validées.
+    match /parcels/{parcelId} {
+      allow read: if isStaff() || (isClientUser() && resource.data.clientId == request.auth.token.clientId);
+      allow write: if false;
+    }
+
+    // Rapports d'installation : construits par le serveur à la validation, lecture par le personnel.
+    match /installations/{clientId} {
+      allow read: if isStaff();
+      allow write: if false;
+    }
+
+    // Missions et observations : produites par le service de synchronisation / IA (compte de service, hors règles).
+    match /missions/{missionId} {
+      allow read: if isStaff() || (isClientUser() && resource.data.clientId == request.auth.token.clientId);
+      allow write: if isAdmin();
+    }
+
+    match /observations/{obsId} {
+      allow read: if isStaff() || (isClientUser() && resource.data.clientId == request.auth.token.clientId);
+      allow create, delete: if isAdmin();
+      // L'agriculteur ne peut que faire évoluer le statut de suivi, parmi une liste fermée : « verified »
+      // (validation agronomique) est réservé au personnel.
+      allow update: if isStaff() || (isClientUser()
+        && resource.data.clientId == request.auth.token.clientId
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+        && request.resource.data.status in ['to_review', 'monitoring', 'resolved', 'unconfirmed']);
+    }
+
+    // Suivis (commentaires, interventions déclarées, signalements d'erreur) : append-only, jamais modifiés.
+    match /followups/{fId} {
+      allow read: if isStaff() || (isClientUser() && resource.data.clientId == request.auth.token.clientId);
+      allow create: if isStaff() || (isClientUser()
+        && request.resource.data.clientId == request.auth.token.clientId
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.kind in ['comment', 'intervention', 'error_report', 'status_change']
+        && request.resource.data.comment is string && request.resource.data.comment.size() <= 1000
+        && get(/databases/$(database)/documents/observations/$(request.resource.data.observationId)).data.clientId == request.auth.token.clientId);
+      allow update, delete: if false;
+    }
+
+    // Journal d'audit : lecture admin, écriture serveur uniquement.
+    match /auditLogs/{id} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /{document=**} { allow read, write: if false; }
+  }
+}
